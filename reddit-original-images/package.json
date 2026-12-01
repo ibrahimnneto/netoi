@@ -1,6 +1,6 @@
 {
   "name": "reddit-original-images",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Userscript that swaps Reddit preview/webp images for the original full-size i.redd.it files.",
   "license": "Apache-2.0",

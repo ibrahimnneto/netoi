@@ -9,8 +9,8 @@ const src = fs.readFileSync(path.join(__dirname, '..', 'reddit-original-images.u
 const core = src.slice(src.indexOf('// #region core'), src.indexOf('// #endregion core'));
 assert.ok(core.length > 200, 'core region not found');
 // eslint-disable-next-line no-new-func
-const { toOriginal, fixText, isContentImage, fileName, extLabel, parseSrcset, widthOf, thumbScore } =
-  new Function(core + '\nreturn { toOriginal, fixText, isContentImage, fileName, extLabel, parseSrcset, widthOf, thumbScore };')();
+const { toOriginal, fixText, isContentImage, fileName, extLabel, parseSrcset, widthOf, thumbScore, parseWayback, waybackRaw, waybackSearch, bestCapture } =
+  new Function(core + '\nreturn { toOriginal, fixText, isContentImage, fileName, extLabel, parseSrcset, widthOf, thumbScore, parseWayback, waybackRaw, waybackSearch, bestCapture };')();
 
 test('the example from the request', () => {
   assert.equal(
@@ -117,4 +117,31 @@ test('helpers', () => {
   assert.ok(thumbScore('https://preview.redd.it/a.jpg?width=320', 320) > thumbScore('https://preview.redd.it/a.jpg?width=108', 108));
   assert.ok(thumbScore('https://preview.redd.it/a.jpg?width=320', 320) > thumbScore('https://preview.redd.it/a.jpg?width=3024', 3024));
   assert.ok(thumbScore('https://preview.redd.it/a.jpg?width=3024', 3024) > thumbScore('https://i.redd.it/a.jpg', 0));
+});
+
+test('Wayback URL helpers', () => {
+  // shape returned by archive.org/wayback/available (checked against the live API)
+  assert.deepEqual(parseWayback('http://web.archive.org/web/20230305120000/https://i.redd.it/abc.jpg'),
+    { ts: '20230305120000', original: 'https://i.redd.it/abc.jpg' });
+  assert.deepEqual(parseWayback('https://web.archive.org/web/20230305120000id_/https://preview.redd.it/abc.jpg?width=960&s=1'),
+    { ts: '20230305120000', original: 'https://preview.redd.it/abc.jpg?width=960&s=1' });
+  assert.deepEqual(parseWayback('http://web.archive.org/web/20080128180550/http://reddit.com:80/r/pics'),
+    { ts: '20080128180550', original: 'http://reddit.com:80/r/pics' });
+  assert.equal(parseWayback('https://example.com/web/2023/x'), null);
+  assert.equal(waybackRaw('20230305120000', 'https://i.redd.it/abc.jpg'), 'https://web.archive.org/web/20230305120000id_/https://i.redd.it/abc.jpg');
+  assert.equal(waybackSearch('https://i.redd.it/abc.jpg'), 'https://web.archive.org/web/*/i.redd.it/abc.jpg*');
+});
+
+test('bestCapture: an archived original beats any preview; bigger previews beat smaller', () => {
+  const prev = (w, ts = '2022') => ({ ts, original: `https://preview.redd.it/abc.jpg?width=${w}&auto=webp&s=x` });
+  const orig = { ts: '2021', original: 'https://i.redd.it/abc.jpg' };
+  assert.equal(bestCapture([prev(1080), orig, prev(320)]).original, orig.original);
+  assert.equal(bestCapture([prev(1080), orig]).kind, 'original');
+  const b = bestCapture([prev(320), prev(960, '2023'), prev(640)]);
+  assert.equal(b.kind, 'preview');
+  assert.equal(b.width, 960);
+  assert.equal(b.raw, 'https://web.archive.org/web/2023id_/https://preview.redd.it/abc.jpg?width=960&auto=webp&s=x');
+  assert.equal(b.page, 'https://web.archive.org/web/2023/https://preview.redd.it/abc.jpg?width=960&auto=webp&s=x');
+  assert.equal(bestCapture([prev(960), { ts: '1', original: 'https://preview.redd.it/abc.jpg?auto=webp&s=y' }]).width, 100000, 'no width = full-size source');
+  assert.equal(bestCapture([]), null);
 });

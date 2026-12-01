@@ -22,7 +22,23 @@ const IMAGES = {
   dyn1abc: { type: 'jpeg', pal: ['#a1c4fd', '#c2e9fb', '#ffffff', '#4f6d9a', '#334b70', '#1c2a40'], seed: 61 },
   gone404: { type: 'jpeg', pal: ['#999', '#666', '#ccc', '#555', '#444', '#333'], seed: 7 },
   forb403: { type: 'jpeg', pal: ['#9be15d', '#00e3ae', '#ffffff', '#2f7d5b', '#1f5a41', '#0f3324'], seed: 9 },
+  dead404: { type: 'jpeg', pal: ['#f8b195', '#c06c84', '#fde2c8', '#6c5b7b', '#4b3d5c', '#2a2238'], seed: 13 },
+  prev404: { type: 'jpeg', pal: ['#84fab0', '#8fd3f4', '#ffffff', '#2c7a7b', '#1d5c5d', '#0f3536'], seed: 17 },
+  lost404: { type: 'jpeg', pal: ['#e0c3fc', '#8ec5fc', '#ffffff', '#5b5f97', '#3f4373', '#22254a'], seed: 19 },
+  down404: { type: 'jpeg', pal: ['#fbc2eb', '#a6c1ee', '#ffffff', '#7b5ea7', '#5a447f', '#322546'], seed: 23 },
 };
+
+/* Fake Wayback Machine. Each id here is DELETED on Reddit (i.redd.it answers 404 + placeholder). */
+const ARCHIVE = {
+  gone404: { orig: '20230305120000' },      // original archived; preview still live
+  dead404: { orig: '20210704093000' },      // preview AND original deleted; original archived
+  prev404: { prev: [320, 960] },             // only previews archived
+  lost404: {},                               // nothing archived
+  down404: null,                             // archive unreachable (503)
+};
+const DEAD_PREVIEW = new Set(['dead404']);
+const archiveHits = [];
+const violations = [];
 const ORIG = { w: 2400, h: 1600 };
 const bin = {};
 
@@ -53,8 +69,9 @@ async function makeFixtures(browser) {
         prev: small.toDataURL('image/webp', 0.8).split(',')[1],
       };
     }
-    const ph = document.createElement('canvas'); ph.width = 120; ph.height = 90;
-    const g = ph.getContext('2d'); g.fillStyle = '#ddd'; g.fillRect(0, 0, 120, 90);
+    // same size as Reddit's real "deleted" placeholder (measured: 130x60 grey PNG, HTTP 404)
+    const ph = document.createElement('canvas'); ph.width = 130; ph.height = 60;
+    const g = ph.getContext('2d'); g.fillStyle = '#ddd'; g.fillRect(0, 0, 130, 60);
     res.placeholder = ph.toDataURL('image/png').split(',')[1];
     return res;
   }, { IMAGES, ORIG });
@@ -90,6 +107,13 @@ customElements.define('x-card', class extends HTMLElement { constructor() { supe
 document.getElementById('add').onclick = () => { document.getElementById('more').innerHTML = '<a id="dyn" href="${P('dyn1abc', 'jpg', 960)}"><img src="${P('dyn1abc', 'jpg', 320)}" width="80" alt=""></a>'; };
 </script></body></html>`;
 
+const FEED_DELETED = `<!doctype html><html class="theme-light"><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>r/deleted</title>
+<style>body{margin:0;font:15px/1.5 system-ui,sans-serif;background:#eef0f3}main{max-width:720px;margin:0 auto;padding:16px}article{background:#fff;border-radius:16px;padding:16px;margin:0 0 16px}
+img{max-width:100%;border-radius:10px;display:block}</style></head><body><main>
+<article><h2>Deleted post image</h2><a id="deadlink" href="${P('dead404', 'jpg', 2400)}"><img id="deadimg" src="${P('dead404', 'jpg', 640)}" alt=""></a></article>
+<article><h2>Still fine</h2><img id="okimg" src="${P('gal1aaa', 'jpg', 640)}" alt=""></article>
+</main></body></html>`;
+
 const MEDIA_HTML = '<!doctype html><html><head><title>reddit media</title></head><body style="background:#000;color:#fff"><p>Reddit’s own media page</p></body></html>';
 
 function idFrom(url) {
@@ -102,8 +126,39 @@ async function setupRoutes(ctx) {
     const req = route.request();
     const u = new URL(req.url());
     const cors = { 'access-control-allow-origin': '*', 'access-control-expose-headers': 'content-length, content-type' };
+    const json = (status, obj) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(obj), headers: cors });
+    if (u.hostname === 'archive.org' && u.pathname === '/wayback/available') {
+      const target = u.searchParams.get('url');
+      const id = idFrom(/^https?:/.test(target) ? target : 'https://' + target);
+      archiveHits.push('avail:' + id);
+      if (u.searchParams.get('timestamp') !== '19960101') violations.push('availability lookup must ask for the earliest capture');
+      if (ARCHIVE[id] === null) return json(503, { error: 'busy' });
+      const a = ARCHIVE[id] || {};
+      if (!a.orig) return json(200, { url: target, archived_snapshots: {} });
+      return json(200, { url: target, archived_snapshots: { closest: { status: '200', available: true, timestamp: a.orig, url: `http://web.archive.org/web/${a.orig}/https://i.redd.it/${id}.jpg` } }, timestamp: '19960101' });
+    }
+    if (u.hostname === 'web.archive.org' && u.pathname === '/cdx/search/cdx') {
+      const target = u.searchParams.get('url');
+      const id = idFrom('https://' + target);
+      archiveHits.push('cdx:' + target);
+      if (u.searchParams.getAll('filter').join() !== 'statuscode:200,mimetype:image/.*') violations.push('CDX lookup must keep only HTTP 200 image captures');
+      if (ARCHIVE[id] === null) return json(503, { error: 'busy' });
+      const a = ARCHIVE[id] || {};
+      const head = [['timestamp', 'original']];
+      if (target.startsWith('i.redd.it/')) return json(200, a.orig ? head.concat([[a.orig, `https://i.redd.it/${id}.jpg`]]) : []);
+      if (u.searchParams.get('matchType') === 'prefix' && a.prev) return json(200, head.concat(a.prev.map((w, i) => [`2022010100000${i}`, `https://preview.redd.it/${id}.jpg?width=${w}&auto=webp&s=x${w}`])));
+      return json(200, []);
+    }
+    if (u.hostname === 'web.archive.org') {
+      const m = /^\/web\/(\d+)id_\/(.+)$/.exec(u.pathname + u.search);
+      if (m) {
+        const f = bin[idFrom(m[2])];
+        return route.fulfill({ status: 200, contentType: 'image/jpeg', body: m[2].includes('i.redd.it') ? f.orig : f.prev, headers: cors });
+      }
+    }
     if (u.hostname === 'preview.redd.it') {
       const f = bin[idFrom(req.url())];
+      if (DEAD_PREVIEW.has(idFrom(req.url()))) return route.fulfill({ status: 404, contentType: 'image/png', body: bin.placeholder, headers: cors });
       if (!f || u.pathname.includes('snoovatar')) return route.fulfill({ status: 200, contentType: 'image/png', body: bin.placeholder, headers: cors });
       return route.fulfill({ status: 200, contentType: 'image/webp', body: f.prev, headers: cors });
     }
@@ -116,7 +171,7 @@ async function setupRoutes(ctx) {
       }
       const id = idFrom(req.url());
       const f = bin[id];
-      if (!f || id === 'gone404') return route.fulfill({ status: 404, contentType: 'image/png', body: bin.placeholder, headers: cors });
+      if (!f || id in ARCHIVE) return route.fulfill({ status: 404, contentType: 'image/png', body: bin.placeholder, headers: cors });
       if (id === 'forb403' && req.method() === 'HEAD') return route.fulfill({ status: 403, body: '', headers: cors });
       const png = /\.png$/i.test(u.pathname);
       return route.fulfill({ status: 200, contentType: png ? 'image/png' : 'image/jpeg', body: f.orig, headers: cors });
@@ -124,6 +179,7 @@ async function setupRoutes(ctx) {
     if (u.hostname === 'external-preview.redd.it') return route.fulfill({ status: 200, contentType: 'image/png', body: bin.placeholder });
     if (/(^|\.)reddit\.com$/.test(u.hostname)) {
       if (u.pathname === '/media') return route.fulfill({ status: 200, contentType: 'text/html', body: MEDIA_HTML });
+      if (u.pathname.startsWith('/r/deleted')) return route.fulfill({ status: 200, contentType: 'text/html', body: FEED_DELETED });
       if (u.pathname.startsWith('/r/test')) {
         const body = u.searchParams.has('dark') ? FEED.replace('class="theme-light"', 'class="theme-dark"').replace('background:#eef0f3;color:#1a1a1b', 'background:#0e1113;color:#e8eaed').replace(/background:#fff;/g, 'background:#181c1f;') : FEED;
         return route.fulfill({ status: 200, contentType: 'text/html', body });
@@ -148,7 +204,7 @@ function shim(settings) {
       fetch(o.url, { method: o.method || 'GET', headers: o.headers || {} }).then(async (r) => {
         const hdrs = [...r.headers].map(([k, v]) => k + ': ' + v).join('\\r\\n');
         const response = o.responseType === 'blob' ? await r.blob() : await r.text();
-        o.onload && o.onload({ status: r.status, finalUrl: r.url, responseHeaders: hdrs, response });
+        o.onload && o.onload({ status: r.status, finalUrl: r.url, responseHeaders: hdrs, response, responseText: typeof response === 'string' ? response : undefined });
       }).catch((e) => o.onerror && o.onerror(e));
     };
   })();`;
@@ -218,14 +274,91 @@ test('a /media page that wraps a preview is rewritten to the original without re
   await page.context().close();
 });
 
-test('if the original was deleted, the preview stays and a toast explains why', async () => {
-  const page = await newPage();
+test('archive rescue off: a deleted original keeps the preview and a toast explains why', async () => {
+  const page = await newPage({ settings: { archive: false } });
   const url = P('gone404', 'jpg', 640);
   await page.goto(url);
   await page.locator('.toast.err').waitFor();
   assert.equal(page.url(), url);
   assert.match(await page.locator('.toast.err').innerText(), /isn’t available \(HTTP 404\)/);
   await shot(page, 'preview-missing-toast');
+  await page.context().close();
+});
+
+const RAW = (ts, url) => `https://web.archive.org/web/${ts}id_/${url}`;
+
+test('deleted original: the preview page jumps straight to the archived original', async () => {
+  const page = await newPage();
+  await page.goto(P('gone404', 'jpg', 640, 'my-cat'));
+  await page.waitForURL(RAW('20230305120000', 'https://i.redd.it/gone404.jpg'));
+  assert.equal(await page.evaluate(() => document.images[0]?.naturalWidth), ORIG.w, 'the archived full-size file is shown');
+  assert.ok(archiveHits.includes('avail:gone404'));
+  assert.deepEqual(page.errors, []);
+  await page.context().close();
+});
+
+test('only previews archived: jump to the LARGEST archived preview, but never to a smaller one', async () => {
+  let page = await newPage();
+  await page.goto(P('prev404', 'jpg', 320));
+  await page.waitForURL(/web\.archive\.org\/web\/\d+id_\/https:\/\/preview\.redd\.it\/prev404\.jpg\?width=960&/);
+  await page.context().close();
+
+  page = await newPage();
+  const big = P('prev404', 'jpg', 1080);
+  await page.goto(big);
+  await page.locator('.toast.info').waitFor();
+  assert.equal(page.url(), big, 'a live 1080px preview beats an archived 960px one');
+  assert.match(await page.locator('.toast.info').innerText(), /only has a smaller copy/);
+  await page.context().close();
+});
+
+test('nothing archived / archive down: stay put and say so, with a link to search', async () => {
+  let page = await newPage();
+  const url = P('lost404', 'jpg', 640);
+  await page.goto(url);
+  await page.locator('.toast.err').waitFor();
+  assert.equal(page.url(), url);
+  assert.match(await page.locator('.toast.err').innerText(), /isn’t archived/);
+  assert.equal(await page.locator('.toast.err a').getAttribute('href'), 'https://web.archive.org/web/*/i.redd.it/lost404.jpg*');
+  await shot(page, 'not-archived-toast');
+  await page.context().close();
+
+  page = await newPage();
+  await page.goto(P('down404', 'jpg', 640));
+  await page.locator('.toast.err').waitFor();
+  assert.match(await page.locator('.toast.err').innerText(), /didn’t answer/);
+  await page.context().close();
+});
+
+test('a reddit.com/media page for a deleted image redirects to the archived copy', async () => {
+  const page = await newPage();
+  await page.goto('https://www.reddit.com/media?url=' + encodeURIComponent('https://i.redd.it/dead404.jpg'));
+  await page.waitForURL(RAW('20210704093000', 'https://i.redd.it/dead404.jpg'));
+  await page.context().close();
+});
+
+test('deleted images inside Reddit pages are restored from the archive in place', async () => {
+  const page = await newPage();
+  await page.goto('https://www.reddit.com/r/deleted/');
+  const raw = RAW('20210704093000', 'https://i.redd.it/dead404.jpg');
+  await page.waitForFunction((r) => document.querySelector('#deadimg').getAttribute('src') === r && document.querySelector('#deadimg').naturalWidth === 2400, raw);
+  assert.equal(await page.getAttribute('#deadlink', 'href'), raw, 'its link points at the archived copy too');
+  assert.match(await page.getAttribute('#deadimg', 'title'), /restored from the Wayback Machine \(Jul 4, 2021\)/);
+  assert.match(await page.getAttribute('#okimg', 'src'), /preview\.redd\.it/, 'healthy images are untouched');
+
+  await page.locator('.fab').click();
+  await page.locator('.tag.arch').waitFor();
+  assert.equal(await page.locator('.tag.arch').innerText(), 'ARCHIVED');
+  await page.locator('.tile', { has: page.locator('.tag.arch') }).click();
+  await waitImg(page);
+  assert.equal(await page.evaluate(() => document.querySelector('rpo-ui').shadowRoot.querySelector('.vw-img').src), raw);
+  assert.match(await page.locator('.vw-chip').innerText(), /Wayback Machine · Jul 4, 2021/);
+  assert.equal(await page.locator('.vw-chip').getAttribute('href'), 'https://web.archive.org/web/20210704093000/https://i.redd.it/dead404.jpg');
+  await shot(page, 'viewer-archived');
+  await page.keyboard.press('c');
+  assert.equal(await page.evaluate(() => window.__gm.clip.at(-1)), raw, 'copy gives the working archived link');
+  assert.deepEqual(page.errors, []);
+  assert.deepEqual(violations, []);
   await page.context().close();
 });
 

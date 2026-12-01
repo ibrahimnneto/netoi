@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Reddit Original Images
 // @namespace    https://github.com/ibrahimnneto/netoi
-// @version      1.0.0
-// @description  Swaps Reddit's resized / webp preview images for the original full-size i.redd.it files. Redirects preview links, fixes image links on Reddit, adds an image viewer and one-tap gallery downloads, and can load full-res images in posts. Works on desktop and mobile.
+// @version      1.1.0
+// @description  Swaps Reddit's resized / webp preview images for the original full-size i.redd.it files, and rescues deleted images from the Wayback Machine. Redirects preview links, fixes image links on Reddit, adds an image viewer and one-tap gallery downloads. Works on desktop and mobile.
 // @author       netoi
 // @license      Apache-2.0
 // @homepageURL  https://github.com/ibrahimnneto/netoi/tree/main/reddit-original-images
@@ -19,6 +19,8 @@
 // @inject-into  content
 // @connect      i.redd.it
 // @connect      preview.redd.it
+// @connect      archive.org
+// @connect      web.archive.org
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM.getValue
@@ -45,6 +47,11 @@
  *         redirect without looping. The script shows its own viewer there.
  *  external-preview.redd.it/...  -> preview of an OFF-site image (imgur etc.).
  *         The original isn't derivable from the URL, so it's left alone.
+ *
+ *  Deleted images: i.redd.it / preview.redd.it answer HTTP 404 with a 130x60
+ *  grey placeholder PNG. When that happens the script asks the Wayback Machine
+ *  for an archived copy (original first, then the largest archived preview)
+ *  and redirects to / swaps in web.archive.org/web/<timestamp>id_/<url>.
  */
 
 (function () {
@@ -141,6 +148,41 @@
     return m ? +m[1] : 0;
   }
 
+  /** Reddit serves this 130x60 grey PNG (with HTTP 404) for deleted images. */
+  const PLACEHOLDER = { w: 130, h: 60 };
+
+  /** Split a web.archive.org capture URL into its timestamp and archived URL. */
+  function parseWayback(url) {
+    const m = /^(?:https?:)?\/\/web\.archive\.org\/web\/(\d{4,14})(?:[a-z]{2}_)?\/(.+)$/i.exec(url || '');
+    if (!m) return null;
+    const original = /^https?:\/\//i.test(m[2]) ? m[2] : 'https://' + m[2].replace(/^\/+/, '');
+    return { ts: m[1], original: original };
+  }
+
+  /** Raw archived bytes (no Wayback toolbar or rewriting): the "id_" flag. */
+  function waybackRaw(ts, original) { return 'https://web.archive.org/web/' + ts + 'id_/' + original; }
+  function waybackPage(ts, original) { return 'https://web.archive.org/web/' + ts + '/' + original; }
+  /** Wayback "all captures" listing for an image (originals and previews). */
+  function waybackSearch(original) {
+    return 'https://web.archive.org/web/*/' + String(original).replace(/^https?:\/\//, '') + '*';
+  }
+
+  /** Pick the best archived capture: any original beats previews; bigger previews beat smaller. */
+  function bestCapture(caps) {
+    let best = null, bestScore = -1;
+    (caps || []).forEach(function (c) {
+      if (!c || !c.ts || !c.original) return;
+      const isOrig = /^https?:\/\/i\.redd\.it\//i.test(c.original);
+      const w = isOrig ? 0 : widthOf(c.original) || 100000; // no width= on a preview = full-size source
+      const score = isOrig ? 1e9 : w;
+      if (score > bestScore) { best = { ts: c.ts, original: c.original, kind: isOrig ? 'original' : 'preview', width: isOrig ? 0 : w }; bestScore = score; }
+    });
+    if (!best) return null;
+    best.raw = waybackRaw(best.ts, best.original);
+    best.page = waybackPage(best.ts, best.original);
+    return best;
+  }
+
   /** Higher = better grid thumbnail. Prefers ~320px previews, avoids full originals. */
   function thumbScore(url, w) {
     if (/^(?:https?:)?\/\/i\.redd\.it\//i.test(url)) return 1;
@@ -217,6 +259,128 @@
     return p;
   }
 
+  /* ── Wayback Machine lookup ── */
+
+  function jsonGet(url, timeoutMs) {
+    if (!gmXhrFn()) {
+      // archive.org's availability API sends Access-Control-Allow-Origin: *, so plain fetch works too
+      return fetch(url, { credentials: 'omit' }).then(function (r) { if (!r.ok) throw new Error('http ' + r.status); return r.json(); });
+    }
+    return request({ url: url, timeout: timeoutMs, headers: { Accept: 'application/json' } }).then(function (r) {
+      if (r.status !== 200) throw new Error('http ' + r.status);
+      const body = r.responseText != null ? r.responseText : r.response;
+      return typeof body === 'string' ? JSON.parse(body) : body;
+    });
+  }
+
+  /** archive.org availability API (fast). timestamp=19960101 asks for the EARLIEST capture: before any deletion. */
+  function availLookup(target) {
+    const q = 'https://archive.org/wayback/available?timestamp=19960101&url=' + encodeURIComponent(target);
+    return jsonGet(q, 9000).then(function (j) {
+      const c = j && j.archived_snapshots && j.archived_snapshots.closest;
+      if (!c || c.available === false || String(c.status) !== '200') return [];
+      const p = parseWayback(c.url);
+      return p ? [{ ts: p.ts, original: p.original }] : [];
+    });
+  }
+
+  /** CDX index: only HTTP 200 image captures; prefix mode finds every archived preview size. */
+  function cdxLookup(target, prefix) {
+    const q = 'https://web.archive.org/cdx/search/cdx?url=' + encodeURIComponent(target) + (prefix ? '&matchType=prefix' : '') +
+      '&output=json&fl=timestamp,original&filter=statuscode:200&filter=mimetype:image/.*&collapse=urlkey&limit=' + (prefix ? 150 : 3);
+    return jsonGet(q, 12000).then(function (rows) {
+      if (!Array.isArray(rows) || rows.length < 2) return [];
+      return rows.slice(1).map(function (r) { return { ts: r[0], original: /^https?:/i.test(r[1]) ? r[1] : 'https://' + r[1] }; });
+    });
+  }
+
+  const archiveCache = new Map();   // original → Promise<result>
+  const archiveFound = new Map();   // original → result (only hits), for instant reuse
+  const archiveQueue = [];
+  let archiveActive = 0;
+  function pumpArchive() {
+    while (archiveActive < 2 && archiveQueue.length) {
+      archiveActive++;
+      archiveQueue.shift()().then(function () { archiveActive--; pumpArchive(); });
+    }
+  }
+
+  /**
+   * Find an archived copy of a Reddit image.
+   * Resolves { raw, page, ts, kind: 'original'|'preview', width } on a hit,
+   * { none: true } when the archive has nothing, { error: true } when it couldn't be reached.
+   * Returns as soon as an archived ORIGINAL turns up; otherwise waits for the preview search.
+   */
+  function findArchived(original, knownPreviews, urgent) {
+    if (archiveCache.has(original)) return archiveCache.get(original);
+    const run = function () {
+      return new Promise(function (resolve) {
+        const name = original.replace(/^https:\/\/i\.redd\.it\//, '');
+        const caps = [];
+        let pending = 0, failed = 0, total = 0, settled = false;
+        const finish = function (res) {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (res.raw) archiveFound.set(original, res);
+          resolve(res);
+        };
+        const fallback = function () { return bestCapture(caps) || (failed === total ? { error: true } : { none: true }); };
+        const track = function (promise, isOriginal) {
+          pending++; total++;
+          promise.then(function (list) {
+            list.forEach(function (c) { caps.push(c); });
+            if (isOriginal && list.length) finish(bestCapture(list));
+          }, function () { failed++; }).then(function () { if (--pending === 0) finish(fallback()); });
+        };
+        track(availLookup(original), true);
+        track(cdxLookup(original.replace(/^https:\/\//, ''), false), true);
+        track(cdxLookup('preview.redd.it/' + name, true), false);
+        (knownPreviews || []).forEach(function (p) {
+          // slugged previews ("title-v0-<id>.jpg") can't be found from the id alone, so search their exact name too
+          const m = /^https?:\/\/preview\.redd\.it\/([^?#]+)/i.exec(p || '');
+          if (m && m[1] !== name) track(cdxLookup('preview.redd.it/' + m[1], true), false);
+        });
+        const timer = setTimeout(function () { finish(bestCapture(caps) || { error: true }); }, 15000);
+      });
+    };
+    const p = urgent ? run() : new Promise(function (resolve) {
+      archiveQueue.push(function () { const q = run(); q.then(resolve); return q; });
+      pumpArchive();
+    });
+    archiveCache.set(original, p);
+    p.then(function (res) { if (res.error) archiveCache.delete(original); }); // let a later attempt retry
+    return p;
+  }
+
+  function fmtArchiveDate(ts) {
+    const d = new Date(Date.UTC(+ts.slice(0, 4), (+ts.slice(4, 6) || 1) - 1, +ts.slice(6, 8) || 1));
+    try { return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' }); } catch (_) { return ts.slice(0, 4); }
+  }
+
+  /** Load an archived image into an <img>; if the page's CSP blocks web.archive.org, retry as a blob. */
+  function loadArchivedInto(img, res) {
+    return new Promise(function (resolve) {
+      const done = function (ok) { img.removeEventListener('load', onLoad); img.removeEventListener('error', onErr); resolve(ok); };
+      const onLoad = function () { done(true); };
+      const onErr = function () {
+        img.removeEventListener('error', onErr);
+        request({ url: res.raw, responseType: 'blob', timeout: 60000 }).then(function (r) {
+          if (r.status === 200 && r.response) { img.addEventListener('error', function () { done(false); }, { once: true }); img.src = URL.createObjectURL(r.response); }
+          else done(false);
+        }, function () { done(false); });
+      };
+      img.addEventListener('load', onLoad);
+      img.addEventListener('error', onErr);
+      if (img.hasAttribute('srcset')) img.setAttribute('srcset', res.raw);
+      img.src = res.raw;
+    });
+  }
+
+  function isPlaceholder(img) {
+    return img.naturalWidth === PLACEHOLDER.w && img.naturalHeight === PLACEHOLDER.h;
+  }
+
   function saveBlob(blob, name) {
     const href = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -285,7 +449,7 @@
 
   /* ═══════════════════════════════ Settings ═══════════════════════════════ */
 
-  const DEFAULTS = { redirect: true, links: true, hd: false, copy: true, viewer: true, fab: 'auto', fabSide: 'right', fabY: 0.68 };
+  const DEFAULTS = { redirect: true, links: true, hd: false, copy: true, viewer: true, archive: true, fab: 'auto', fabSide: 'right', fabY: 0.68 };
   let S = Object.assign({}, DEFAULTS);
 
   async function loadSettings() {
@@ -338,6 +502,7 @@
     alert: [['path', 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z'], ['path', 'M12 7.5v5.5'], ['path', 'M12 16.5h.01']],
     sparkle: [['path', 'M12 3.5l1.9 4.6 4.6 1.9-4.6 1.9L12 16.5l-1.9-4.6L5.5 10l4.6-1.9z'], ['path', 'M18.5 15.5l.8 1.9 1.9.8-1.9.8-.8 1.9-.8-1.9-1.9-.8 1.9-.8z']],
     paste: [['path', 'M9 3.5h6v3H9z'], ['path', 'M15 5h1.5A2.5 2.5 0 0 1 19 7.5v11a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 5 18.5v-11A2.5 2.5 0 0 1 7.5 5H9']],
+    archive: [['path', 'M4.5 4.5h15a1 1 0 0 1 1 1v2.5a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1z'], ['path', 'M5.5 9v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V9'], ['path', 'M10 13h4']],
     trash: [['path', 'M4.5 7h15'], ['path', 'M9.5 7V5a1.5 1.5 0 0 1 1.5-1.5h2A1.5 1.5 0 0 1 14.5 5v2'], ['path', 'M6.5 7l.8 11.2A2 2 0 0 0 9.3 20h5.4a2 2 0 0 0 2-1.8L17.5 7']],
   };
 
@@ -442,7 +607,10 @@ font:800 11px/21px var(--font);text-align:center;box-shadow:0 2px 8px rgba(0,0,0
 align-items:center;gap:8px;pointer-events:none;width:max-content;max-width:calc(100vw - 24px)}
 .toast{display:flex;align-items:center;gap:10px;padding:10px 16px 10px 10px;border-radius:15px;background:rgba(22,23,28,.94);color:#fff;
 font:500 13.5px/1.35 var(--font);box-shadow:0 16px 40px -10px rgba(0,0,0,.55),0 0 0 1px rgba(255,255,255,.07);
--webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);animation:toast-in .32s cubic-bezier(.2,.9,.3,1.2);max-width:min(440px,calc(100vw - 24px))}
+-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);animation:toast-in .32s cubic-bezier(.2,.9,.3,1.2);max-width:min(460px,calc(100vw - 24px));pointer-events:auto}
+.toast .ta{flex:none;margin:-2px -6px -2px 4px;padding:6px 11px;border-radius:10px;background:rgba(255,255,255,.14);color:#fff;font-weight:650;font-size:12.5px;text-decoration:none;white-space:nowrap;transition:background .15s}
+.toast .ta:hover{background:rgba(255,255,255,.26)}
+.toast.arch .ti{background:linear-gradient(135deg,#f5b544,#d9822b)}
 .toast.out{animation:toast-out .2s ease-in forwards}
 .toast .ti{width:24px;height:24px;border-radius:8px;display:grid;place-items:center;flex:none;background:var(--grad)}
 .toast.err .ti{background:#e5484d}
@@ -487,6 +655,7 @@ justify-content:center;gap:7px;transition:background .15s,transform .1s,opacity 
 .tile:hover img{transform:scale(1.06)}
 .tag{position:absolute;left:6px;top:6px;padding:2px 6px;border-radius:6px;font:800 9.5px/14px var(--font);letter-spacing:.05em;color:#fff;
 background:rgba(0,0,0,.5);-webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px)}
+.tag.arch{background:rgba(201,118,22,.9)}
 .acts{position:absolute;right:6px;bottom:6px;display:flex;gap:5px;opacity:0;transform:translateY(5px);transition:opacity .18s,transform .18s}
 .tile:hover .acts,.tile:focus-within .acts{opacity:1;transform:none}
 .acts button{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;color:#fff;background:rgba(10,10,14,.58);
@@ -561,6 +730,9 @@ background:linear-gradient(rgba(0,0,0,.68),rgba(0,0,0,.3) 55%,transparent);point
 .vw-meta{flex:1;min-width:0}
 .vw-meta b{display:block;font-weight:650;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .vw-meta span{display:block;font-size:12px;color:rgba(255,255,255,.72);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vw-chip{display:inline-flex;align-items:center;gap:5px;margin-top:5px;padding:3px 9px 3px 6px;border-radius:8px;max-width:100%;
+background:rgba(245,170,60,.18);color:#ffd08a;font:650 11.5px/1.3 var(--font);text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;transition:background .15s}
+.vw-chip:hover{background:rgba(245,170,60,.3)}
 .vw-acts{display:flex;gap:6px;flex:none}
 .vb{width:40px;height:40px;border-radius:12px;display:grid;place-items:center;color:#fff;background:rgba(255,255,255,.11);
 -webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px);transition:background .15s,transform .1s;text-decoration:none}
@@ -657,9 +829,10 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
     let wrap = root.querySelector('.toasts');
     if (!wrap) { wrap = h('div', { class: 'toasts', role: 'status', 'aria-live': 'polite' }); root.appendChild(wrap); }
     const type = opts.type || 'ok';
-    const ic = type === 'busy' ? h('span', { class: 'tspin' }) : icon(type === 'err' ? 'alert' : type === 'info' ? 'sparkle' : 'check', 15);
+    const ic = type === 'busy' ? h('span', { class: 'tspin' }) : icon(type === 'err' ? 'alert' : type === 'info' ? 'sparkle' : type === 'arch' ? 'archive' : 'check', 15);
     const text = h('span', null, msg);
-    const el = h('div', { class: 'toast ' + type }, h('span', { class: 'ti' }, ic), text);
+    const action = opts.action ? h('a', { class: 'ta', href: opts.action.href, target: '_blank', rel: 'noopener noreferrer' }, opts.action.label) : null;
+    const el = h('div', { class: 'toast ' + type }, h('span', { class: 'ti' }, ic), text, action);
     wrap.appendChild(el);
     while (wrap.children.length > 3) wrap.firstElementChild.remove();
     let timer = 0;
@@ -673,7 +846,7 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
         setTimeout(function () { el.remove(); }, 220);
       },
     };
-    const ms = opts.ms != null ? opts.ms : (type === 'err' ? 5200 : type === 'busy' ? 0 : 2400);
+    const ms = opts.ms != null ? opts.ms : (type === 'busy' ? 0 : opts.action ? 9000 : type === 'err' ? 5200 : 2400);
     if (ms) timer = setTimeout(api.close, ms);
     return api;
   }
@@ -685,13 +858,15 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
   }
 
   async function copyLinks(list) {
-    const ok = await copyText(list.map(function (it) { return it.url; }).join('\n'));
+    const ok = await copyText(list.map(bestUrl).join('\n'));
     toast(ok ? 'Copied ' + plural(list.length, 'link') : 'Couldn’t access the clipboard', { type: ok ? 'ok' : 'err' });
   }
 
+  function bestUrl(item) { return item.archived ? item.archived.raw : item.url; }
+
   async function downloadOne(item) {
     const t = toast('Downloading ' + item.name + '…', { type: 'busy' });
-    const ok = await downloadFile(item.url, item.name, false);
+    const ok = await downloadFile(bestUrl(item), item.name, false);
     t.close();
     toast(ok ? 'Saved ' + item.name : 'Opened in a new tab — save it from there', { type: ok ? 'ok' : 'info' });
   }
@@ -704,7 +879,7 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
     let ok = 0;
     for (let i = 0; i < list.length; i++) {
       t.update('Downloading ' + (i + 1) + ' of ' + list.length + '…');
-      if (await downloadFile(list[i].url, list[i].name, true)) ok++;
+      if (await downloadFile(bestUrl(list[i]), list[i].name, true)) ok++;
       await sleep(250);
     }
     t.close();
@@ -712,7 +887,7 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
     toast(ok === list.length ? 'Downloaded ' + plural(ok, 'image') : 'Downloaded ' + ok + ' of ' + list.length + ' images', { type: ok === list.length ? 'ok' : 'err' });
   }
 
-  function itemFor(url) { return { url: url, name: fileName(url), ext: extLabel(url), thumb: null }; }
+  function itemFor(url) { return { url: url, name: fileName(url), ext: extLabel(url), thumb: null, archived: archiveFound.get(url) || null, previews: [] }; }
 
   /* ═══════════════════════════════ Viewer / lightbox ═══════════════════════════════ */
 
@@ -729,8 +904,9 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
     const spin = h('div', { class: 'vw-spin' });
     const nameEl = h('b');
     const infoEl = h('span');
+    const chip = h('a', { class: 'vw-chip', target: '_blank', rel: 'noopener noreferrer', hidden: true, title: 'Open this capture on the Wayback Machine' });
     const zoomBtn = h('button', { class: 'vb', type: 'button', title: 'Actual size (Z)', 'aria-label': 'Toggle actual size', onclick: function () { setActual(!st.actual); } }, icon('zoomIn', 20));
-    const copyBtn = h('button', { class: 'vb', type: 'button', title: 'Copy original link (C)', 'aria-label': 'Copy original link', onclick: function () { copyLink(cur().url); } }, icon('link', 20));
+    const copyBtn = h('button', { class: 'vb', type: 'button', title: 'Copy original link (C)', 'aria-label': 'Copy original link', onclick: function () { copyCur(); } }, icon('link', 20));
     const dlBtn = h('button', { class: 'vb pri', type: 'button', title: 'Download original (D)', 'aria-label': 'Download original', onclick: function () { downloadOne(cur()); } }, icon('download', 20));
     const openA = st.standalone ? null : h('a', { class: 'vb opt', href: '#', target: '_blank', rel: 'noopener noreferrer', title: 'Open original in a new tab', 'aria-label': 'Open original in a new tab' }, icon('external', 20));
     const closeBtn = h('button', { class: 'vb', type: 'button', title: st.standalone ? 'Close viewer and show Reddit’s page (Esc)' : 'Close (Esc)', 'aria-label': 'Close viewer', onclick: function () { closeViewer(); } }, icon('close', 20));
@@ -741,10 +917,18 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
 
     const wrap = h('div', { class: 'vw', role: 'dialog', tabindex: '-1', 'aria-modal': 'true', 'aria-label': 'Original image viewer' },
       stage, spin,
-      h('div', { class: 'vw-top' }, h('div', { class: 'vw-meta' }, nameEl, infoEl), h('div', { class: 'vw-acts' }, zoomBtn, copyBtn, openA, dlBtn, closeBtn)),
+      h('div', { class: 'vw-top' }, h('div', { class: 'vw-meta' }, nameEl, infoEl, chip), h('div', { class: 'vw-acts' }, zoomBtn, copyBtn, openA, dlBtn, closeBtn)),
       prev, next, count, err);
 
     function cur() { return st.list[st.i]; }
+
+    function copyCur() {
+      const it = cur();
+      if (!it.archived) { copyLink(it.url); return; }
+      copyText(it.archived.raw).then(function (ok) {
+        toast(ok ? 'Archived copy’s link copied' : 'Couldn’t access the clipboard', { type: ok ? 'arch' : 'err' });
+      });
+    }
 
     function updateInfo() {
       const it = cur();
@@ -777,14 +961,16 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
       }
     }
 
-    function showErr(title, msg) {
+    function showErr(title, msg, action) {
       err.replaceChildren(
         h('div', { class: 'eic' }, icon('alert', 26)),
         h('b', null, title),
         h('p', null, msg),
-        st.standalone
-          ? h('button', { class: 'btn', type: 'button', onclick: function () { closeViewer(); } }, 'Show Reddit’s page')
-          : h('a', { class: 'btn', href: cur().url, target: '_blank', rel: 'noopener noreferrer' }, icon('external', 16), 'Try opening it'));
+        action
+          ? h('a', { class: 'btn', href: action.href, target: '_blank', rel: 'noopener noreferrer' }, icon(action.icon || 'external', 16), action.label)
+          : st.standalone
+            ? h('button', { class: 'btn', type: 'button', onclick: function () { closeViewer(); } }, 'Show Reddit’s page')
+            : h('a', { class: 'btn', href: cur().url, target: '_blank', rel: 'noopener noreferrer' }, icon('external', 16), 'Try opening it'));
       err.hidden = false;
     }
 
@@ -792,6 +978,7 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
       st.i = Math.max(0, Math.min(st.list.length - 1, i));
       const it = cur();
       const token = ++st.token;
+      let rescuing = false;
       st.actual = false;
       wrap.classList.remove('actual', 'nozoom');
       zoomBtn.replaceChildren(icon('zoomIn', 20));
@@ -799,10 +986,73 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
       spin.hidden = false;
       err.hidden = true;
       nameEl.textContent = it.name;
-      if (openA) openA.href = it.url;
+      if (openA) openA.href = bestUrl(it);
+      if (it.archived) {
+        chip.replaceChildren(icon('archive', 13), 'Wayback Machine · ' + fmtArchiveDate(it.archived.ts) + (it.archived.kind === 'preview' ? ' · preview size' : ''));
+        chip.href = it.archived.page;
+        chip.hidden = false;
+      } else chip.hidden = true;
       updateInfo();
+
+      // The original is gone (404) or won't load: find an archived copy and go there.
+      const rescue = function (status) {
+        if (rescuing || token !== st.token) return;
+        rescuing = true;
+        const search = { href: waybackSearch(it.url), label: 'Search the Wayback Machine', icon: 'archive' };
+        if (!S.archive) {
+          spin.hidden = true;
+          showErr('Image not available', (status ? 'Reddit answers HTTP ' + status + ' for this file — it was most likely deleted.' : 'This image won’t load.') + ' Turn on “Rescue deleted images” to look for archived copies automatically.', search);
+          return;
+        }
+        spin.hidden = false;
+        img.classList.remove('ld');
+        infoEl.textContent = 'Deleted from Reddit · looking for an archived copy…';
+        findArchived(it.url, it.previews, true).then(function (res) {
+          if (token !== st.token) return;
+          if (res.raw) {
+            it.archived = res;
+            if (st.standalone) {
+              toast('Opening the archived copy from ' + fmtArchiveDate(res.ts) + '…', { type: 'busy' });
+              location.replace(res.raw);
+              return;
+            }
+            show(st.i);
+            return;
+          }
+          spin.hidden = true;
+          if (res.error) showErr('Image deleted', 'The Wayback Machine didn’t answer, so no archived copy could be checked. Try again in a moment.', search);
+          else showErr('Image deleted and not archived', 'Reddit no longer has this file and the Wayback Machine has no copy of it.', search);
+        });
+      };
+
       img.onload = function () {
         if (token !== st.token) return;
+        if (!it.archived && isPlaceholder(img)) {
+          // Reddit's grey "deleted" graphic: confirm with the status code when we can, then rescue
+          probe(it.url).then(function (p) { if (p.ok !== true) rescue(p.status); else reveal(); });
+          return;
+        }
+        reveal();
+      };
+      img.onerror = function () {
+        if (token !== st.token) return;
+        if (!it.archived) { rescue(0); return; }
+        if (!it.archivedBlob) {
+          // a page CSP may block web.archive.org images: fetch the bytes and show them as a blob instead
+          request({ url: it.archived.raw, responseType: 'blob', timeout: 60000 }).then(function (r) {
+            if (token !== st.token) return;
+            if (r.status === 200 && r.response) { it.archivedBlob = URL.createObjectURL(r.response); img.src = it.archivedBlob; }
+            else failArchived();
+          }, function () { if (token === st.token) failArchived(); });
+          return;
+        }
+        failArchived();
+      };
+      const failArchived = function () {
+        spin.hidden = true;
+        showErr('Couldn’t load the archived copy', 'The Wayback Machine has this image, but it didn’t load here. Open it there instead.', { href: it.archived.page, label: 'Open on the Wayback Machine', icon: 'archive' });
+      };
+      const reveal = function () {
         spin.hidden = true;
         img.classList.add('ld');
         if (/PNG|GIF|WEBP/.test(it.ext)) img.classList.add('alpha');
@@ -810,28 +1060,22 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
         updateInfo();
         if (st.standalone) document.title = it.name + ' (' + img.naturalWidth + '×' + img.naturalHeight + ')';
       };
-      img.onerror = function () {
-        if (token !== st.token) return;
-        spin.hidden = true;
-        showErr('Couldn’t load this image', 'It may have been deleted, or the connection dropped.');
-      };
-      img.src = it.url;
-      probe(it.url).then(function (p) {
-        if (token !== st.token) return;
-        if (p.size) it.size = p.size;
-        updateInfo();
-        if (p.ok === false) {
-          spin.hidden = true;
-          showErr('Image not available', 'Reddit answers HTTP ' + p.status + ' for this file — it was most likely deleted. What you see behind this is Reddit’s placeholder.');
-        }
-      });
+      img.src = it.archivedBlob || bestUrl(it);
+      if (!it.archived) {
+        probe(it.url).then(function (p) {
+          if (token !== st.token) return;
+          if (p.size && p.ok !== false) it.size = p.size; // a 404's size is the placeholder's
+          if (!rescuing) updateInfo();
+          if (p.ok === false) rescue(p.status);
+        });
+      }
       const many = st.list.length > 1;
       prev.hidden = next.hidden = count.hidden = !many;
       prev.disabled = st.i === 0;
       next.disabled = st.i === st.list.length - 1;
       count.textContent = (st.i + 1) + ' / ' + st.list.length;
       const n = st.list[st.i + 1];
-      if (n) { const pre = new Image(); pre.decoding = 'async'; pre.src = n.url; }
+      if (n) { const pre = new Image(); pre.decoding = 'async'; pre.src = bestUrl(n); }
     }
 
     function go(d) {
@@ -887,7 +1131,7 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
         else if (k === 'ArrowRight') go(1);
         else if (k === 'ArrowLeft') go(-1);
         else if (k === 'd' || k === 'D') downloadOne(cur());
-        else if (k === 'c' || k === 'C') copyLink(cur().url);
+        else if (k === 'c' || k === 'C') copyCur();
         else if (k === 'z' || k === 'Z') setActual(!st.actual);
         else if (k === '+' || k === '=') setActual(true);
         else if (k === '-') setActual(false);
@@ -924,6 +1168,11 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
       if (!url || !isContentImage(url)) return;
       let it = found.get(url);
       if (!it) { it = itemFor(url); it.score = -1; found.set(url, it); }
+      const pm = /^(?:https?:)?\/\/preview\.redd\.it\/[^?#]+/i.exec(raw);
+      if (pm) {
+        const pv = pm[0].replace(/^\/\//, 'https://');
+        if (it.previews.indexOf(pv) === -1 && it.previews.length < 3) it.previews.push(pv);
+      }
       if (thumb) {
         const abs = thumb.startsWith('//') ? 'https:' + thumb : thumb;
         const sc = thumbScore(abs, w);
@@ -937,6 +1186,8 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
           const v = el.getAttribute(a);
           if (v) add(v, v, widthOf(v));
         });
+        const ro = el.getAttribute('data-rpo-orig');
+        if (ro) add(ro, null, 0);
         ['srcset', 'data-srcset', 'data-lazy-srcset', 'data-rpo-srcset'].forEach(function (a) {
           const v = el.getAttribute(a);
           if (v && MAYBE_RE.test(v)) parseSrcset(v).forEach(function (c) { add(c.url, c.url, widthOf(c.url, c.w)); });
@@ -1170,18 +1421,41 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
 
   function makeTile(it) {
     const im = h('img', { alt: it.name, loading: 'lazy', decoding: 'async' });
-    im.addEventListener('load', function () { im.classList.add('ld'); });
-    im.addEventListener('error', function () { if (im.getAttribute('src') !== it.url) im.src = it.url; });
-    im.src = it.thumb || it.url;
+    const tag = h('span', { class: 'tag' }, it.ext);
+    const markArchived = function (res) {
+      it.archived = res;
+      tag.textContent = 'ARCHIVED';
+      tag.classList.add('arch');
+      tag.title = 'Deleted from Reddit · archived ' + fmtArchiveDate(res.ts);
+    };
+    im.addEventListener('load', function () {
+      if (S.archive && !im.hasAttribute('data-rescue') && isPlaceholder(im)) {
+        // the thumbnail is Reddit's "deleted" graphic: show the archived copy instead
+        im.setAttribute('data-rescue', '');
+        findArchived(it.url, it.previews).then(function (res) {
+          if (!res.raw) { im.classList.add('ld'); return; }
+          markArchived(res);
+          loadArchivedInto(im, res);
+        });
+        return;
+      }
+      im.classList.add('ld');
+    });
+    im.addEventListener('error', function () {
+      if (im.hasAttribute('data-rescue')) { im.classList.add('ld'); return; }
+      if (im.getAttribute('src') !== it.url) im.src = it.url;
+    });
+    if (it.archived) markArchived(it.archived);
+    im.src = it.archived ? it.archived.raw : it.thumb || it.url;
     const openIt = function () {
       const i = state.items.findIndex(function (x) { return x.url === it.url; });
       openViewer(state.items.slice(), Math.max(0, i));
     };
     const tile = h('div', { class: 'tile', role: 'button', tabindex: '0', title: it.name, 'aria-label': 'View ' + it.name + ' full size' },
       im,
-      h('span', { class: 'tag' }, it.ext),
+      tag,
       h('div', { class: 'acts' },
-        h('button', { type: 'button', title: 'Copy original link', 'aria-label': 'Copy original link', onclick: function (e) { e.stopPropagation(); copyLink(it.url); } }, icon('link', 16)),
+        h('button', { type: 'button', title: 'Copy original link', 'aria-label': 'Copy original link', onclick: function (e) { e.stopPropagation(); copyLink(bestUrl(it)); } }, icon('link', 16)),
         h('button', { type: 'button', title: 'Download original', 'aria-label': 'Download original', onclick: function (e) { e.stopPropagation(); downloadOne(it); } }, icon('download', 16))));
     tile.addEventListener('click', openIt);
     tile.addEventListener('keydown', function (e) {
@@ -1264,6 +1538,7 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
       sw('redirect', 'Redirect preview images', 'Opening a preview.redd.it link jumps straight to the original file.'),
       sw('links', 'Fix image links on Reddit', 'Preview and reddit.com/media links on the page point to the original instead.', function (on) { if (on) processRoot(document); }),
       sw('viewer', 'Image viewer on media pages', 'Replaces Reddit’s reddit.com/media wrapper with a clean full-screen viewer.'),
+      sw('archive', 'Rescue deleted images', 'If an image was deleted or won’t load, jump to its archived copy on the Wayback Machine.'),
       sw('copy', 'Fix links when copying', 'Copied text has its preview links swapped for originals.'),
       sw('hd', 'Full-resolution images in posts', 'Loads originals instead of previews. Uses more data, but “Save image” saves the original.', function (on) { if (on) processRoot(document); else revertHD(); }),
       h('div', { class: 'set static' }, h('div', { class: 'tx' }, h('b', null, 'Floating button'), h('span', null, 'Auto shows it only on pages with images. Drag it to move it.')), h('div', { class: 'seg' }, segBtns)),
@@ -1383,6 +1658,51 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
     });
   }
 
+  /**
+   * Post / comment images that come back as Reddit's "deleted" placeholder (or fail outright):
+   * use the live original if it still exists, otherwise the Wayback Machine's copy.
+   */
+  function installImageRescue() {
+    const consider = function (img, failed) {
+      if (!S.archive || !img || img.localName !== 'img') return;
+      if (ui && img.getRootNode() === ui.root) return;
+      const state = img.getAttribute('data-rpo-archived');
+      if (state === 'pending' || state === 'none') return;
+      const src = img.currentSrc || img.getAttribute('src') || '';
+      if (!MAYBE_RE.test(src)) return;
+      if (!failed && !isPlaceholder(img)) return;
+      const orig = toOriginal(src);
+      if (!orig || !isContentImage(orig)) return;
+      img.setAttribute('data-rpo-archived', 'pending');
+      img.setAttribute('data-rpo-orig', orig); // keeps the image in the panel after its src moves to web.archive.org
+      probe(orig).then(function (p) {
+        if (p.ok === true) {
+          if (src.split('?')[0] === orig) { img.setAttribute('data-rpo-archived', 'none'); return null; } // a genuine 130x60 image
+          // only the preview is broken: the original is still on Reddit
+          img.setAttribute('data-rpo-archived', 'live');
+          if (img.hasAttribute('srcset')) img.setAttribute('srcset', orig);
+          img.src = orig;
+          return null;
+        }
+        return findArchived(orig, [src]);
+      }).then(function (res) {
+        if (!res) return;
+        if (!res.raw) { img.setAttribute('data-rpo-archived', 'none'); return; }
+        img.setAttribute('data-rpo-archived', res.ts);
+        img.title = 'Deleted from Reddit · restored from the Wayback Machine (' + fmtArchiveDate(res.ts) + ')';
+        const a = img.closest('a[href]');
+        if (a && MAYBE_RE.test(a.getAttribute('href') || '')) a.setAttribute('href', res.raw);
+        loadArchivedInto(img, res);
+      });
+    };
+    // load/error don't bubble, but capturing listeners still see them
+    document.addEventListener('load', function (e) { consider(e.target, false); }, true);
+    document.addEventListener('error', function (e) { consider(e.target, true); }, true);
+    onReady(function () {
+      document.querySelectorAll('img').forEach(function (img) { if (img.complete && img.naturalWidth) consider(img, false); });
+    });
+  }
+
   function deepActive() {
     let a = document.activeElement;
     while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
@@ -1453,13 +1773,29 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
     const p = await probe(target, 3500);
     clearTimeout(slowTimer);
     if (slow) slow.close();
-    if (p.ok === false) {
-      whenRoot(function () {
-        toast('The original isn’t available (HTTP ' + p.status + ') — showing the preview instead.', { type: 'err', ms: 7000 });
-      });
+    if (p.ok !== false) { location.replace(target); return; }
+
+    // The original was deleted.
+    const search = { href: waybackSearch(target), label: 'Search archive' };
+    if (!S.archive) {
+      toast('The original isn’t available (HTTP ' + p.status + ') — showing the preview instead.', { type: 'err', ms: 7000 });
       return;
     }
-    location.replace(target);
+    const busy = toast('The original was deleted — checking the Wayback Machine…', { type: 'busy' });
+    const here0 = here.split('#')[0];
+    const results = await Promise.all([findArchived(target, [here0], true), probe(here0, 3500)]);
+    const res = results[0], previewLive = results[1].ok !== false;
+    busy.close();
+    // An archived original always wins. An archived preview only wins if it's bigger than (or replaces) the live one.
+    if (res.raw && (res.kind === 'original' || !previewLive || res.width > (widthOf(here0) || 0))) {
+      toast('Opening the archived copy from ' + fmtArchiveDate(res.ts) + '…', { type: 'arch', ms: 0 });
+      location.replace(res.raw);
+      return;
+    }
+    if (res.raw) toast('The original was deleted. The Wayback Machine only has a smaller copy, so you’re on the best version left.', { type: 'info', action: { href: res.page, label: 'View it' } });
+    else if (res.error) toast('The original was deleted, and the Wayback Machine didn’t answer.', { type: 'err', action: search });
+    else if (previewLive) toast('The original was deleted and isn’t archived — this preview is the only copy left.', { type: 'err', action: search });
+    else toast('This image was deleted and isn’t in the Wayback Machine.', { type: 'err', action: search });
   }
 
   /** reddit.com/media?url=… → fix the inner URL and show the clean viewer. */
@@ -1488,6 +1824,7 @@ background:rgba(30,31,37,.92);-webkit-backdrop-filter:blur(18px);backdrop-filter
     startObserver();
     installInteractionFix();
     installCopyFix();
+    installImageRescue();
 
     const hasMenu = registerMenus([
       ['Open Original Images panel', function () { openPanel('images'); }],
